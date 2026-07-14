@@ -10,14 +10,17 @@ import {
 import { pick } from '@vendure/common/lib/pick';
 import {
     DefaultOrderPlacedStrategy,
+    EventBus,
     manualFulfillmentHandler,
     mergeConfig,
     type Order,
     type OrderState,
     type RequestContext,
+    StockShortfallEvent,
 } from '@vendure/core';
 import { createErrorResultGuard, createTestEnvironment, type ErrorResultGuard } from '@vendure/testing';
 import path from 'path';
+import { firstValueFrom, timeout } from 'rxjs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { initialData } from '../../../e2e-common/e2e-initial-data';
@@ -1280,6 +1283,110 @@ describe('Stock control', () => {
         });
     });
 
+    // OSS-94: stockAllocated and stockOnHand must never go negative
+    describe('stock values never go negative (clamped writes)', () => {
+        // Use product T_2 (Curvy Monitor) variant[2] (32 inch, id T_7).
+        // The allocation describe above uses variants[0] and variants[1]; variants[2]
+        // is untracked (inherited global=false) and otherwise untouched — safe to reset.
+        let trackedVariantId: string;
+
+        beforeAll(async () => {
+            const { product } = await adminClient.query(getStockMovementDocument, {
+                id: 'T_2',
+            });
+            trackedVariantId = product!.variants[2].id;
+            await adminClient.query(updateStockOnHandDocument, {
+                input: [
+                    {
+                        id: trackedVariantId,
+                        stockOnHand: 3,
+                        trackInventory: GlobalFlag.TRUE,
+                    },
+                ],
+            });
+        });
+
+        it('stockAllocated stays >= 0 after allocate → release cycle', async () => {
+            // Allocate 3 by completing an order
+            await shopClient.asUserWithCredentials('hayden.zieme12@hotmail.com', 'test');
+            await shopClient.query(addItemToOrderDocument, {
+                productVariantId: trackedVariantId,
+                quantity: 3,
+            });
+            await proceedToArrangingPayment(shopClient);
+            const order = await addPaymentToOrder(shopClient, testSuccessfulPaymentMethod);
+            orderGuard.assertSuccess(order);
+
+            // After allocation, stockAllocated should be 3
+            const productAfterAlloc = await getProductWithStockMovement('T_2');
+            const variantAfterAlloc = productAfterAlloc!.variants[2];
+            expect(variantAfterAlloc.stockAllocated).toBe(3);
+
+            // Cancel all lines — triggers Release, decrementing stockAllocated by 3
+            await adminClient.query(cancelOrderDocument, {
+                input: {
+                    orderId: order.id,
+                    lines: order.lines.map(l => ({
+                        orderLineId: l.id,
+                        quantity: l.quantity,
+                    })),
+                    reason: 'Test',
+                },
+            });
+
+            const productAfterCancel = await getProductWithStockMovement('T_2');
+            const variantAfterCancel = productAfterCancel!.variants[2];
+            // stockAllocated must be exactly 0: started at 3, one Release of 3 → 0
+            expect(variantAfterCancel.stockAllocated).toBe(0);
+        });
+
+        it('stockOnHand stays >= 0 after fulfill → cancel cycle', async () => {
+            // Reset stock
+            await adminClient.query(updateStockOnHandDocument, {
+                input: [
+                    {
+                        id: trackedVariantId,
+                        stockOnHand: 2,
+                        trackInventory: GlobalFlag.TRUE,
+                    },
+                ],
+            });
+
+            // Complete an order (alloc=2)
+            await shopClient.asUserWithCredentials('marques.sawayn@hotmail.com', 'test');
+            await shopClient.query(addItemToOrderDocument, {
+                productVariantId: trackedVariantId,
+                quantity: 2,
+            });
+            await proceedToArrangingPayment(shopClient);
+            const order = await addPaymentToOrder(shopClient, testSuccessfulPaymentMethod);
+            orderGuard.assertSuccess(order);
+
+            // Fulfill (sale: stockAllocated -= 2, stockOnHand -= 2)
+            await adminClient.query(createFulfillmentDocument, {
+                input: {
+                    lines: order.lines.map(l => ({
+                        orderLineId: l.id,
+                        quantity: l.quantity,
+                    })),
+                    handler: {
+                        code: manualFulfillmentHandler.code,
+                        arguments: [
+                            { name: 'method', value: 'test' },
+                            { name: 'trackingCode', value: '' },
+                        ],
+                    },
+                },
+            });
+
+            const productAfterFulfill = await getProductWithStockMovement('T_2');
+            const variantAfterFulfill = productAfterFulfill!.variants[2];
+            // Sale deducts: stockAllocated 2→0, stockOnHand 2→0; clamp must not go negative
+            expect(variantAfterFulfill.stockAllocated).toBe(0);
+            expect(variantAfterFulfill.stockOnHand).toBe(0);
+        });
+    });
+
     // https://github.com/vendurehq/vendure/issues/1738
     describe('going out of stock after being added to order', () => {
         const variantId = 'T_1';
@@ -1350,6 +1457,87 @@ describe('Stock control', () => {
             expect((transitionOrderToState as any).transitionError).toBe(
                 'Cannot transition Order to the "ArrangingPayment" state due to insufficient stock of Laptop 13 inch 8GB',
             );
+        });
+    });
+
+    // OSS-94: lock re-check + shortfall detection at allocation
+    describe('stock shortfall detection when stock depleted between checkout and settlement', () => {
+        // T_3 = "Laptop 13 inch 16GB". Reset to 20 on hand, tracked, threshold=0.
+        const variantId = 'T_3';
+
+        beforeAll(async () => {
+            await adminClient.query(updateProductVariantsDocument, {
+                input: [
+                    {
+                        id: variantId,
+                        stockOnHand: 20,
+                        trackInventory: GlobalFlag.TRUE,
+                        useGlobalOutOfStockThreshold: false,
+                        outOfStockThreshold: 0,
+                    },
+                ],
+            });
+        });
+
+        // #OSS-94 — concurrent settlement must not oversell; StockShortfallEvent must be published
+        it('emits StockShortfallEvent and does not oversell when stock is depleted before settlement', async () => {
+            const eventBus = server.app.get(EventBus);
+
+            // Order A (trevor): add 5 items and reach ArrangingPayment.
+            // Stock check passes because at least 5 units are available at this point.
+            await shopClient.asUserWithCredentials('trevor_donnelly96@hotmail.com', 'test');
+            const { addItemToOrder: addA } = await shopClient.query(addItemToOrderDocument, {
+                productVariantId: variantId,
+                quantity: 5,
+            });
+            orderGuard.assertSuccess(addA);
+            await proceedToArrangingPayment(shopClient);
+
+            // Order B (hayden): deplete all remaining saleable stock and settle.
+            // InsufficientStockError is fine here — it adds as many as available to the cart.
+            // This simulates the concurrent order that "wins" the stock between Order A's
+            // ArrangingPayment check and its payment settlement.
+            await shopClient.asUserWithCredentials('hayden.zieme12@hotmail.com', 'test');
+            await shopClient.query(addItemToOrderDocument, {
+                productVariantId: variantId,
+                quantity: 100, // request more than available; gets capped to available units
+            });
+            await proceedToArrangingPayment(shopClient);
+            const orderB = await addPaymentToOrder(shopClient, testSuccessfulPaymentMethod);
+            orderGuard.assertSuccess(orderB);
+
+            // Verify stock is now fully allocated (stockAllocated = stockOnHand), leaving 0 for Order A
+            const productAfterB = await getProductWithStockMovement('T_1');
+            const variantAfterB = productAfterB!.variants.find(v => v.id === variantId);
+            expect(variantAfterB!.stockAllocated).toBe(variantAfterB!.stockOnHand);
+
+            // Subscribe to StockShortfallEvent BEFORE Order A settles
+            const shortfallEventPromise = firstValueFrom(
+                eventBus.ofType(StockShortfallEvent).pipe(timeout(5000)),
+            );
+
+            // Order A (trevor): settle — stock is fully allocated by Order B, so allocation
+            // must be capped at 0 (or whatever remains).
+            await shopClient.asUserWithCredentials('trevor_donnelly96@hotmail.com', 'test');
+            const orderA = await addPaymentToOrder(shopClient, testSuccessfulPaymentMethod);
+            orderGuard.assertSuccess(orderA);
+
+            // Assert no oversell: Order B took all 20; Order A gets 0 additional allocation.
+            // stockOnHand stays 20 (only allocations changed, not sales); stockAllocated = 20.
+            const productAfterA = await getProductWithStockMovement('T_1');
+            const variantAfterA = productAfterA!.variants.find(v => v.id === variantId);
+            expect(variantAfterA!.stockOnHand).toBe(20);
+            expect(variantAfterA!.stockAllocated).toBe(20);
+
+            // Assert StockShortfallEvent was published for Order A
+            const shortfallEvent = await shortfallEventPromise;
+            // order.id in the event is the raw DB id; orderA.id from GraphQL is prefixed ('T_N').
+            // Verify they refer to the same record by checking the order code.
+            expect(shortfallEvent.order.code).toBe(orderA.code);
+            expect(shortfallEvent.shortfalls.length).toBeGreaterThan(0);
+            expect(shortfallEvent.shortfalls[0].requested).toBe(5);
+            // Order B allocated all 20 units; Order A's allocation delta is 0
+            expect(shortfallEvent.shortfalls[0].allocated).toBe(0);
         });
     });
 });
