@@ -9,7 +9,9 @@ import { Button } from '@/vdb/components/ui/button.js';
 import { Input } from '@/vdb/components/ui/input.js';
 import { Switch } from '@/vdb/components/ui/switch.js';
 import { DEFAULT_CHANNEL_CODE, NEW_ENTITY_PATH } from '@/vdb/constants.js';
-import {    CustomFieldsPageBlock,
+import { ActionBarItem } from '@/vdb/framework/layout-engine/action-bar-item-wrapper.js';
+import {
+    CustomFieldsPageBlock,
     DetailFormGrid,
     Page,
     PageActionBar,
@@ -17,10 +19,10 @@ import {    CustomFieldsPageBlock,
     PageLayout,
     PageTitle,
 } from '@/vdb/framework/layout-engine/page-layout.js';
-import { ActionBarItem } from '@/vdb/framework/layout-engine/action-bar-item-wrapper.js';
 import { detailPageRouteLoader } from '@/vdb/framework/page/detail-page-route-loader.js';
 import { useDetailPage } from '@/vdb/framework/page/use-detail-page.js';
 import { useChannel } from '@/vdb/hooks/use-channel.js';
+import { z } from '@/vdb/lib/zod.js';
 import { Trans, useLingui } from '@lingui/react/macro';
 import { createFileRoute, useNavigate } from '@tanstack/react-router';
 import { toast } from 'sonner';
@@ -75,8 +77,50 @@ function ChannelDetailPage() {
             return {
                 ...input,
                 currencyCode: undefined,
+                // Omit the "available" lists when the user has left them empty, rather than
+                // sending `[]`. ChannelService.create then derives them from the defaults
+                // (`input.availableCurrencyCodes ?? [defaultCurrencyCode]`), which is what an
+                // empty selection means here — as opposed to `[]`, which would be saved as a
+                // channel with no available currencies/languages at all.
+                availableCurrencyCodes: input.availableCurrencyCodes?.length
+                    ? input.availableCurrencyCodes
+                    : undefined,
+                availableLanguageCodes: input.availableLanguageCodes?.length
+                    ? input.availableLanguageCodes
+                    : undefined,
             };
         },
+        // The generated schema is derived from the GraphQL input type, which only tells us about
+        // nullability — `String!` still permits '', an unfilled `ID!` relation is seeded with '',
+        // and a nullable field can still be required by the server. None of those make a valid
+        // channel, so the fields the user must actually supply are declared here.
+        //
+        // These are only enforced on create: `UpdateChannelInput` makes every field optional and
+        // omits what isn't sent, so an update may legitimately touch just one field.
+        extendSchema: schema =>
+            schema.extend({
+                code: z.string().min(1, { message: t`This field is required` }),
+                token: z.string().min(1, { message: t`This field is required` }),
+                ...(creatingNewEntity
+                    ? {
+                          defaultTaxZoneId: z.string().min(1, { message: t`This field is required` }),
+                          defaultShippingZoneId: z.string().min(1, { message: t`This field is required` }),
+                          // `defaultCurrencyCode` is nullable in the schema, but ChannelService.create
+                          // throws a raw UserInputError unless a defaultCurrencyCode or currencyCode is
+                          // given — and this page always sends `currencyCode: undefined`. It is a nullable
+                          // enum, so it is `null` (not '') until the user picks one; hence invalid_type_error.
+                          // `availableCurrencyCodes` is deliberately NOT required: the server derives it
+                          // from the default when omitted, so requiring it would just be a second field to
+                          // fill for no gain.
+                          defaultCurrencyCode: z
+                              .string({
+                                  required_error: t`This field is required`,
+                                  invalid_type_error: t`This field is required`,
+                              })
+                              .min(1, { message: t`This field is required` }),
+                      }
+                    : {}),
+            }),
         params: { id: params.id },
         onSuccess: async data => {
             if (data.__typename === 'Channel') {
@@ -115,10 +159,12 @@ function ChannelDetailPage() {
             </PageTitle>
             <PageActionBar>
                 <ActionBarItem itemId="save-button" requiresPermission={['UpdateChannel']}>
-                    <Button
-                        type="submit"
-                        disabled={!form.formState.isDirty || !form.formState.isValid || isPending}
-                    >
+                    {/*
+                     * Deliberately not gated on `formState.isValid`: with required fields, an
+                     * untouched invalid form would leave the button disabled with no indication
+                     * of why. `submitHandler` validates and bails, surfacing inline field errors.
+                     */}
+                    <Button type="submit" disabled={!form.formState.isDirty || isPending}>
                         {creatingNewEntity ? <Trans>Create</Trans> : <Trans>Update</Trans>}
                     </Button>
                 </ActionBarItem>
@@ -158,6 +204,7 @@ function ChannelDetailPage() {
                             control={form.control}
                             name="availableLanguageCodes"
                             label={<Trans>Available languages</Trans>}
+                            description={<Trans>Defaults to the default language.</Trans>}
                             render={({ field }) => (
                                 <LanguageSelector
                                     value={field.value ?? []}
@@ -170,6 +217,7 @@ function ChannelDetailPage() {
                             control={form.control}
                             name="availableCurrencyCodes"
                             label={<Trans>Available currencies</Trans>}
+                            description={<Trans>Defaults to the default currency.</Trans>}
                             render={({ field }) => (
                                 <CurrencySelector
                                     value={field.value ?? []}
@@ -191,7 +239,12 @@ function ChannelDetailPage() {
                                     value={field.value ?? ''}
                                     onChange={field.onChange}
                                     multiple={false}
-                                    availableLanguageCodes={availableLanguageCodes ?? []}
+                                    // Narrow to the available languages only once some have been
+                                    // chosen. Passing `[]` would leave nothing to pick from, which
+                                    // is a dead end when this field is required.
+                                    availableLanguageCodes={
+                                        availableLanguageCodes?.length ? availableLanguageCodes : undefined
+                                    }
                                 />
                             )}
                         />
@@ -204,7 +257,9 @@ function ChannelDetailPage() {
                                     value={field.value ?? ''}
                                     onChange={field.onChange}
                                     multiple={false}
-                                    availableCurrencyCodes={availableCurrencyCodes ?? []}
+                                    availableCurrencyCodes={
+                                        availableCurrencyCodes?.length ? availableCurrencyCodes : undefined
+                                    }
                                 />
                             )}
                         />
